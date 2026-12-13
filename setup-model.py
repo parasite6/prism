@@ -11,7 +11,8 @@
 
 The outcome goes to ~/.local/share/prism-models/status.json, which Prism reads
 to pick the interpreter and to explain a refusal. Re-running is cheap: what is
-already in place is checked, not downloaded again.
+already in place is checked, not downloaded again. A venv left behind by a
+Python upgrade was built for another Python and is recreated, not reused.
 
     setup-model.py           check, ask (on a terminal), then set up
     setup-model.py --check   only check the machine and print the verdict
@@ -138,10 +139,51 @@ def runtime_works(python):
     return bool(r and r.returncode == 0)
 
 
+def _cfg_value(venv, key):
+    try:
+        text = (venv / "pyvenv.cfg").read_text()
+    except OSError:
+        return None
+    m = re.search(rf"^{key}\s*=\s*(.+)$", text, re.M)
+    return m.group(1).strip() if m else None
+
+
+def venv_stale(venv):
+    """True if this venv was built for another Python than the running one.
+
+    Its packages live in lib/pythonX.Y for the Python that built it; after a
+    system Python upgrade its interpreter (often a symlink to the new
+    /usr/bin/python3) sees none of them, and the base interpreter pyvenv.cfg
+    names may be gone entirely. A venv-shaped directory with no record of
+    what built it is not trusted either.
+    """
+    if not venv.exists():
+        return False
+    exe = _cfg_value(venv, "executable")
+    if exe and not Path(exe).is_file():
+        return True
+    built = set()
+    version = _cfg_value(venv, "version")
+    if version:
+        parts = version.split(".")
+        if len(parts) >= 2 and all(p.isdigit() for p in parts[:2]):
+            built.add((int(parts[0]), int(parts[1])))
+    for d in venv.glob("lib/python*"):
+        m = re.fullmatch(r"python(\d+)\.(\d+)", d.name)
+        if m:
+            built.add((int(m[1]), int(m[2])))
+    if built:
+        return tuple(sys.version_info[:2]) not in built
+    return (venv / "bin" / "python").exists() and not (venv / "pyvenv.cfg").exists()
+
+
 def install_runtime(index):
     """PyTorch for this driver in .model-venv. It sees the system packages (numpy,
     scipy, Pillow) but not ~/.local, so a user's other Pythons stay out of it."""
     py = VENV / "bin" / "python"
+    if venv_stale(VENV):
+        say(f"{VENV} was built for a different Python; recreating it...")
+        shutil.rmtree(VENV)
     if not py.exists():
         say(f"Creating {VENV}...")
         subprocess.run(["/usr/bin/python3", "-m", "venv", "--system-site-packages", str(VENV)], check=True)

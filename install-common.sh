@@ -61,10 +61,38 @@ prism_copy() {  # $1: the calling installer's path
     exec "$DIR/$(basename "$1")"
 }
 
+prism_pdf_python() {
+    # Python 3.14 for the PDF venv is missing: offer to install Fedora's.
+    # Asked on /dev/tty (stdin may be the installer pipe under curl | bash);
+    # with no terminal to ask on, go ahead anyway, as setup-model.py does.
+    # PRISM_PDF_YES=1 never asks.
+    if [[ -z "${PRISM_PDF_YES:-}" && -t 2 && -w /dev/tty ]]; then
+        local answer=""
+        printf "Prism's PDF libraries need Python 3.14 (onnxruntime has no Python 3.15 wheels). Install it now with sudo dnf install python3.14? [Y/n] " >/dev/tty
+        read -r answer </dev/tty || answer=""
+        case $answer in n|N|no|No|NO) return 1;; esac
+    fi
+    sudo dnf install -y python3.14
+}
+
 prism_pdf() {
-    if [[ ! -x "$DIR/.pdf-venv/bin/python" && -z "${PRISM_SKIP_PDF:-}" ]]; then
-        echo "Setting up the PDF libraries (once; downloads ~450 MB from PyPI)..."
-        "$DIR/setup-pdf.sh" || echo "PDF setup failed; everything but PDF conversions works. Retry: $DIR/setup-pdf.sh" >&2
+    # setup-pdf.sh --check is the judge: it passes only for a venv built for
+    # the selected Python 3.14 whose packages import, so a venv stranded by
+    # a Python upgrade (or a broken or missing one) is rebuilt, a working one
+    # is left alone, and PRISM_SKIP_PDF touches neither. setup-pdf.sh exits 3
+    # when no Python 3.14 is installed: offer to dnf-install it, then retry.
+    [[ -n "${PRISM_SKIP_PDF:-}" ]] && return 0
+    "$DIR/setup-pdf.sh" --check && return 0
+    local rc=0
+    "$DIR/setup-pdf.sh" || rc=$?
+    if [[ $rc -eq 3 ]]; then
+        if prism_pdf_python; then
+            "$DIR/setup-pdf.sh" || echo "PDF setup failed; everything but PDF conversions works. Retry: $DIR/setup-pdf.sh" >&2
+        else
+            echo "PDF setup failed; install Python 3.14 first (sudo dnf install python3.14), then retry: $DIR/setup-pdf.sh" >&2
+        fi
+    elif [[ $rc -ne 0 ]]; then
+        echo "PDF setup failed; everything but PDF conversions works. Retry: $DIR/setup-pdf.sh" >&2
     fi
 }
 

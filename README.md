@@ -324,6 +324,12 @@ sudo dnf install python3-gobject python3-cairo gtk4 gtk4-layer-shell ImageMagick
   `input` group. Without it only Ctrl+Alt+C works. The daemon asks the kernel
   for the binding's keys only, so typing and mouse movement never reach it.
 - REMOVE BG on photos needs an NVIDIA GPU ([4.4](#the-gpu-model)).
+- The PDF libraries in `.pdf-venv` need Python 3.14, whatever the system
+  Python is: `onnxruntime` (for PDF-to-Markdown layout analysis) has wheels
+  up to 3.14 and none for 3.15+. Any `python3.14` works (Fedora's
+  `python3.14` package or one on `PATH`); set `PRISM_PDF_PYTHON` to point at
+  a specific interpreter. If none is found, the installer asks before
+  running `sudo dnf install python3.14`.
 
 You don't have to check these yourself: the installers do, and print one
 `sudo dnf install` command for anything missing.
@@ -370,10 +376,13 @@ Re-run the same installer to update.
    `sudo dnf install` command for all of it.
 2. Copy the code to `~/.local/share/prism`, so nothing running ever sees a
    half-edited checkout.
-3. The first time, set up the PDF libraries in `.pdf-venv` (about 450 MB from
-   PyPI) with `setup-pdf.sh`.
+3. Set up the PDF libraries in `.pdf-venv` (about 450 MB from PyPI) with
+   `setup-pdf.sh`, unless the venv already works under Python 3.14. A venv
+   built for a different Python — left behind by a Fedora Python upgrade —
+   a broken one, or a missing one is rebuilt.
 4. Set up REMOVE BG's GPU model with `setup-model.py` ([4.4](#the-gpu-model)).
-   What's already in place is checked, not downloaded again.
+   What's already in place is checked, not downloaded again, and a venv
+   built for a different Python is recreated the same way.
 
 **`install-nautilus.sh`** then:
 

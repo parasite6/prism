@@ -20,6 +20,7 @@ import unittest.mock
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zipfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -1590,6 +1591,49 @@ class ModelSetupTests(unittest.TestCase):
                 status.write_text(json.dumps({"ok": True, "python": "/nonexistent/python"}))
                 self.assertEqual(matting.python(), "/usr/bin/python3")  # gone: back to the system one
 
+    def test_a_venv_for_another_python_is_stale(self):
+        mod = _setup_model()
+        major, minor = sys.version_info.major, sys.version_info.minor
+        with tempfile.TemporaryDirectory() as d:
+            venv = Path(d) / "venv"
+            self.assertFalse(mod.venv_stale(venv))  # nothing there yet
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").symlink_to("/usr/bin/python3")
+            self.assertTrue(mod.venv_stale(venv))  # a python with no record of its version
+            (venv / "pyvenv.cfg").write_text(f"version = {major}.{minor}.0\nexecutable = {sys.executable}\n")
+            self.assertFalse(mod.venv_stale(venv))
+            (venv / "pyvenv.cfg").write_text(f"version = {major}.{minor + 9}.0\nexecutable = {sys.executable}\n")
+            self.assertTrue(mod.venv_stale(venv))  # built for another Python
+            (venv / "pyvenv.cfg").write_text(
+                f"version = {major}.{minor}.0\nexecutable = /nonexistent/python3.99\n")
+            self.assertTrue(mod.venv_stale(venv))  # its base interpreter is gone
+            (venv / "lib" / f"python{major}.{minor}").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text(f"executable = {sys.executable}\n")
+            self.assertFalse(mod.venv_stale(venv))  # only the lib directory says, and it agrees
+
+    def test_a_stale_model_venv_is_recreated_not_reused(self):
+        mod = _setup_model()
+        with tempfile.TemporaryDirectory() as d:
+            venv = Path(d) / ".model-venv"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").write_text("stale")
+            (venv / "MARKER").write_text("old")
+            (venv / "pyvenv.cfg").write_text("version = 3.99.0\nexecutable = /nonexistent/python3.99\n")
+
+            def fake_run(cmd, **_kw):
+                if "venv" in cmd and "-m" in cmd:  # creating the replacement venv
+                    target = Path(cmd[-1])
+                    (target / "bin").mkdir(parents=True, exist_ok=True)
+                    (target / "bin" / "python").write_text("new")
+                    version = f"{sys.version_info.major}.{sys.version_info.minor}.0"
+                    (target / "pyvenv.cfg").write_text(f"version = {version}\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(mod, "VENV", venv), patch.object(mod.subprocess, "run", fake_run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.install_runtime("cu130"), str(venv / "bin" / "python"))
+            self.assertFalse((venv / "MARKER").exists())  # the stale venv went, not pip-installed into
+
     def test_weights_download_is_verified(self):
         import matting
         mod = _setup_model()
@@ -1609,6 +1653,177 @@ class ModelSetupTests(unittest.TestCase):
                     self.assertEqual(dest.read_bytes(), src.read_bytes())
                     src.unlink()
                     mod.fetch_weights()  # already in place: not fetched again
+
+
+class PdfSetupTests(unittest.TestCase):
+    """setup-pdf.sh and prism_pdf(): a venv built for another Python (the
+    kind a Fedora upgrade strands) or a broken one is rebuilt, a working one
+    passes --check untouched, a failed rebuild keeps the old venv, and a
+    missing Python 3.14 (setup-pdf.sh exit 3) makes the installer offer to
+    dnf-install it and retry. Everything runs in a disposable folder; a
+    rebuild installs tiny stub wheels so it needs no network. Most tests pin
+    PRISM_PDF_PYTHON to the system Python so the version logic is exercised
+    whatever the machine's default Python is."""
+
+    def folder(self, requirements=""):
+        tmp = tempfile.TemporaryDirectory(prefix="prism-pdf-setup-")
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        shutil.copy(ROOT / "setup-pdf.sh", folder / "setup-pdf.sh")
+        (folder / "setup-pdf.sh").chmod(0o755)
+        if requirements is not None:
+            (folder / "requirements-pdf.txt").write_text(requirements)
+        return folder
+
+    def make_venv(self, folder):
+        venv = folder / ".pdf-venv"
+        subprocess.run(["/usr/bin/python3", "-m", "venv", str(venv)],
+                       check=True, capture_output=True, timeout=120)
+        return venv
+
+    def stub_wheels(self, folder):
+        """One-wheel-per-package stand-ins for the PDF libraries, so a full
+        setup-pdf.sh run installs and verifies them with no network."""
+        wheels = []
+        for name in ("pymupdf", "pymupdf4llm", "pdf2docx"):
+            dist = f"{name}-0.dist-info"
+            files = {f"{name}.py": "# stub wheel\n",
+                     f"{dist}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 0\n",
+                     f"{dist}/WHEEL": "Wheel-Version: 1.0\nGenerator: prism-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                     f"{dist}/RECORD": f"{name}.py,,\n{dist}/METADATA,,\n{dist}/WHEEL,,\n{dist}/RECORD,,\n"}
+            wheel = folder / f"{name}-0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as z:
+                for path, text in files.items():
+                    z.writestr(path, text)
+            wheels.append(wheel)
+        return wheels
+
+    def stubs(self, venv):
+        site = next(venv.glob("lib/python*/site-packages"))
+        for name in ("pymupdf.py", "pymupdf4llm.py", "pdf2docx.py"):
+            (site / name).write_text("")
+        return site
+
+    def current(self):
+        return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    def other(self):
+        return f"{sys.version_info.major}.{sys.version_info.minor + 9}"
+
+    def check(self, folder, pdf_python="/usr/bin/python3"):
+        env = dict(os.environ, PRISM_PDF_PYTHON=pdf_python)
+        return subprocess.run(["bash", str(folder / "setup-pdf.sh"), "--check"], env=env,
+                              capture_output=True, text=True, timeout=120)
+
+    def full(self, folder, pdf_python="/usr/bin/python3"):
+        env = dict(os.environ, PRISM_PDF_PYTHON=pdf_python)
+        return subprocess.run(["bash", str(folder / "setup-pdf.sh")], env=env,
+                              capture_output=True, text=True, timeout=300)
+
+    def test_a_missing_python314_exits_3_with_the_dnf_command(self):
+        folder = self.folder()
+        result = self.full(folder, pdf_python="/nonexistent/python3.14")
+        self.assertEqual(result.returncode, 3)  # the installers key on this to offer the install
+        self.assertIn("sudo dnf install python3.14", result.stderr)
+        self.assertNotEqual(self.check(folder, pdf_python="/nonexistent/python3.14").returncode, 0)
+
+    def test_missing_venv_fails_the_check(self):
+        self.assertNotEqual(self.check(self.folder()).returncode, 0)
+
+    def test_a_venv_for_another_python_fails_the_check_even_if_it_imports(self):
+        folder = self.folder()
+        venv = self.make_venv(folder)
+        self.stubs(venv)  # imports would pass; the version alone condemns it
+        cfg = venv / "pyvenv.cfg"
+        cfg.write_text(cfg.read_text().replace(self.current() + ".", self.other() + "."))
+        self.assertNotEqual(self.check(folder).returncode, 0)
+
+    def test_a_venv_whose_packages_do_not_import_fails_the_check(self):
+        folder = self.folder()
+        self.make_venv(folder)  # right Python, but none of the PDF packages
+        self.assertNotEqual(self.check(folder).returncode, 0)
+
+    def test_a_working_venv_passes_the_check_untouched(self):
+        folder = self.folder()
+        venv = self.make_venv(folder)
+        self.stubs(venv)
+        cfg = venv / "pyvenv.cfg"
+        before = cfg.read_bytes()
+        self.assertEqual(self.check(folder).returncode, 0)
+        self.assertEqual(cfg.read_bytes(), before)
+
+    def test_a_stale_venv_is_rebuilt_by_a_full_run(self):
+        folder = self.folder(requirements=None)
+        (folder / "requirements-pdf.txt").write_text(
+            "".join(f"{w}\n" for w in self.stub_wheels(folder)))
+        venv = self.make_venv(folder)
+        site = self.stubs(venv)
+        (venv / "MARKER").write_text("old")
+        cfg = venv / "pyvenv.cfg"
+        cfg.write_text(cfg.read_text().replace(self.current() + ".", self.other() + "."))
+        result = self.full(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(self.current() + ".", cfg.read_text())  # rebuilt for this Python
+        self.assertFalse((venv / "MARKER").exists())  # swapped, not patched in place
+        self.assertEqual((site / "pymupdf.py").read_text(), "# stub wheel\n")  # new packages, not the old stubs
+        self.assertEqual(list(folder.glob(".pdf-venv.build.*")), [])
+        self.assertEqual(list(folder.glob(".pdf-venv.old.*")), [])
+
+    def test_a_failed_rebuild_leaves_the_old_venv_alone(self):
+        folder = self.folder(requirements=None)  # pip fails at once, no network needed
+        venv = self.make_venv(folder)
+        (venv / "MARKER").write_text("old")
+        cfg = venv / "pyvenv.cfg"
+        cfg.write_text(cfg.read_text().replace(self.current() + ".", self.other() + "."))
+        result = self.full(folder)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((venv / "MARKER").is_file())  # still exactly as it was
+        self.assertIn(self.other() + ".", cfg.read_text())
+        self.assertEqual(list(folder.glob(".pdf-venv.build.*")), [])
+        self.assertEqual(list(folder.glob(".pdf-venv.old.*")), [])
+
+    def test_prism_pdf_rebuilds_only_when_the_check_fails(self):
+        # (name, --check exit, full-run exits in order, skip?, expected setup-pdf.sh calls, sudo calls)
+        scenarios = (
+            ("healthy venv is left alone", 0, "0", False, ["call:--check"], []),
+            ("unhealthy venv is rebuilt", 1, "0", False, ["call:--check", "call:"], []),
+            ("missing Python 3.14 is dnf-installed, then retried", 1, "3,0", False,
+             ["call:--check", "call:", "call:"], ["sudo:dnf install -y python3.14"]),
+            ("PRISM_SKIP_PDF touches nothing", 1, "0", True, [], []),
+        )
+        for name, check_code, full_codes, skip, want_calls, want_sudo in scenarios:
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                folder = Path(d)
+                prism = folder / "data" / "prism"
+                (prism).mkdir(parents=True)
+                log, count, sudolog = folder / "calls.log", folder / "full.count", folder / "sudo.log"
+                stub = prism / "setup-pdf.sh"
+                stub_text = "\n".join((
+                    "#!/usr/bin/env bash",
+                    f'echo "call:$*" >> "{log}"',
+                    'if [[ "${1:-}" == "--check" ]]; then exit __CHECK__; fi',
+                    f'n=0; [[ -f "{count}" ]] && n=$(cat "{count}")',
+                    f'n=$((n + 1)); echo "$n" > "{count}"',
+                    'code=$(echo "__FULL__" | cut -d, -f"$n")',
+                    'exit "$code"',
+                )) + "\n"
+                stub.write_text(stub_text.replace("__CHECK__", str(check_code))
+                                           .replace("__FULL__", full_codes))
+                stub.chmod(0o755)
+                bindir = folder / "bin"
+                bindir.mkdir()
+                sudo = bindir / "sudo"
+                sudo.write_text(f'#!/usr/bin/env bash\necho "sudo:$*" >> "{sudolog}"\n')
+                sudo.chmod(0o755)
+                env = dict(os.environ, HOME=d, XDG_DATA_HOME=str(folder / "data"),
+                           PATH=f"{bindir}:{os.environ['PATH']}", PRISM_PDF_YES="1")
+                env.pop("PRISM_SKIP_PDF", None)
+                if skip:
+                    env["PRISM_SKIP_PDF"] = "1"
+                subprocess.run(["bash", "-c", f'. "{ROOT}/install-common.sh"; prism_pdf'],
+                               env=env, check=True, capture_output=True, text=True, timeout=60)
+                self.assertEqual(log.read_text().splitlines() if log.exists() else [], want_calls)
+                self.assertEqual(sudolog.read_text().splitlines() if sudolog.exists() else [], want_sudo)
 
 
 if __name__ == "__main__":
